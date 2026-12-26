@@ -76,10 +76,19 @@ function snapshot(notebook: INotebookModel) {
   };
 }
 
-function jsonHeaders(settings: ServerConnection.ISettings): Headers {
+async function post<T>(route: string, body: object): Promise<T> {
+  const settings = ServerConnection.makeSettings();
   const headers = new Headers(settings.init.headers);
   headers.set('Content-Type', 'application/json');
-  return headers;
+  const response = await ServerConnection.makeRequest(
+    URLExt.join(settings.baseUrl, 'raybook/api/v1', route),
+    { ...settings.init, method: 'POST', headers, body: JSON.stringify(body) },
+    settings
+  );
+  if (!response.ok) {
+    throw await ServerConnection.ResponseError.create(response);
+  }
+  return (await response.json()) as T;
 }
 
 function applyOutputs(
@@ -103,26 +112,6 @@ function applyOutputs(
   }, false);
 }
 
-async function requestEnvironment(
-  path: string
-): Promise<IRayBookConfigResponse> {
-  const settings = ServerConnection.makeSettings();
-  const response = await ServerConnection.makeRequest(
-    URLExt.join(settings.baseUrl, 'raybook/api/v1/config'),
-    {
-      ...settings.init,
-      method: 'POST',
-      headers: jsonHeaders(settings),
-      body: JSON.stringify({ path }),
-    },
-    settings
-  );
-  if (!response.ok) {
-    throw await ServerConnection.ResponseError.create(response);
-  }
-  return (await response.json()) as IRayBookConfigResponse;
-}
-
 function environmentDialogBody(
   config: IRayBookConfigResponse,
   trans: TranslationBundle
@@ -135,7 +124,7 @@ function environmentDialogBody(
     ? 'rb-EnvironmentStatus rb-mod-registered'
     : 'rb-EnvironmentStatus';
   status.textContent = config.registered
-    ? trans.__('Notebook environment registered')
+    ? trans.__('Notebook configuration loaded')
     : trans.__('Base environment');
   node.append(status);
 
@@ -184,7 +173,9 @@ async function showEnvironment(
   trans: TranslationBundle
 ): Promise<void> {
   try {
-    const config = await requestEnvironment(panel.context.path);
+    const config = await post<IRayBookConfigResponse>('config', {
+      path: panel.context.path,
+    });
     await showDialog({
       title: trans.__('RayBook environment'),
       body: environmentDialogBody(config, trans),
@@ -223,27 +214,11 @@ async function executeBatch(
   checkSnapshot();
   await context.save();
   checkSnapshot();
-  const settings = ServerConnection.makeSettings();
-  const cellIds = items.map((item) => item.options.cell.model.id);
-  const response = await ServerConnection.makeRequest(
-    URLExt.join(settings.baseUrl, 'raybook/api/v1/execute'),
-    {
-      ...settings.init,
-      method: 'POST',
-      headers: jsonHeaders(settings),
-      body: JSON.stringify({
-        path,
-        cell_ids: cellIds,
-        code_cells: expected.code,
-      }),
-    },
-    settings
-  );
-  if (!response.ok) {
-    throw await ServerConnection.ResponseError.create(response);
-  }
-
-  const result = (await response.json()) as IRayBookResponse;
+  const result = await post<IRayBookResponse>('execute', {
+    path,
+    cell_ids: items.map((item) => item.options.cell.model.id),
+    code_cells: expected.code,
+  });
   checkSnapshot();
   applyOutputs(notebook, result);
   const completed = new Set(
@@ -345,7 +320,7 @@ const executorPlugin: JupyterFrontEndPlugin<INotebookCellExecutor> = {
 
 const environmentPlugin: JupyterFrontEndPlugin<void> = {
   id: '@jupyter-notebook/raybook-extension:environment-viewer',
-  description: 'Shows the Ray runtime environment registered for a notebook.',
+  description: 'Shows the notebook sidecar and Ray environment.',
   autoStart: true,
   requires: [IToolbarWidgetRegistry, ITranslator],
   activate: (
@@ -360,7 +335,7 @@ const environmentPlugin: JupyterFrontEndPlugin<void> = {
       (panel) => {
         const button = new ToolbarButton({
           label: trans.__('RayBook environment'),
-          tooltip: trans.__('View the registered RayBook environment'),
+          tooltip: trans.__('View notebook configuration and environment'),
           onClick: () => {
             void showEnvironment(panel, trans);
           },
