@@ -67,12 +67,12 @@ function codeCells(notebook: INotebookModel): ICodeCellModel[] {
 function snapshot(notebook: INotebookModel) {
   const cells = codeCells(notebook);
   return {
-    code: cells.map((model) => [model.id, model.sharedModel.getSource()]),
-    effects: cells.map((model) => [
+    code_cells: cells.map((model) => [model.id, model.sharedModel.getSource()]),
+    cell_metadata: cells.map((model) => [
       model.getMetadata('raybook'),
       model.getMetadata('tags'),
     ]),
-    kernel: notebook.getMetadata('kernelspec'),
+    kernelspec: notebook.getMetadata('kernelspec') ?? null,
   };
 }
 
@@ -217,7 +217,7 @@ async function executeBatch(
   const result = await post<IRayBookResponse>('execute', {
     path,
     cell_ids: items.map((item) => item.options.cell.model.id),
-    code_cells: expected.code,
+    ...expected,
   });
   checkSnapshot();
   applyOutputs(notebook, result);
