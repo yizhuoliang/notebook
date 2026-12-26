@@ -15,18 +15,23 @@ import type * as nbformat from '@jupyterlab/nbformat';
 import {
   INotebookCellExecutor,
   type INotebookModel,
+  INotebookWidgetFactory,
   type NotebookPanel,
+  type NotebookWidgetFactory,
 } from '@jupyterlab/notebook';
 import { ServerConnection } from '@jupyterlab/services';
-import { ITranslator, type TranslationBundle } from '@jupyterlab/translation';
+import {
+  ITranslator,
+  nullTranslator,
+  type TranslationBundle,
+} from '@jupyterlab/translation';
 import { Widget } from '@lumino/widgets';
 
 interface IRayBookCell {
-  index: number;
   id: string;
   execution_count: number | null;
   outputs: nbformat.IOutput[];
-  status: 'executed' | 'reused' | 'failed';
+  status: 'executed' | 'reused' | 'failed' | 'discarded' | 'skipped';
 }
 
 interface IRayBookResponse {
@@ -49,17 +54,26 @@ interface IPendingExecution {
   resolve: (success: boolean) => void;
 }
 
-const pending = new Map<INotebookModel, IPendingExecution[]>();
+const contexts = new WeakMap<INotebookModel, NotebookPanel['context']>();
+const pending = new WeakMap<INotebookModel, IPendingExecution[]>();
+const running = new WeakMap<INotebookModel, Promise<void>>();
 
-function applyBranding(translator: ITranslator): void {
-  const logo = document.getElementById('jp-NotebookLogo');
-  if (!logo) {
-    return;
-  }
-  const trans = translator.load('notebook');
-  logo.replaceChildren(document.createTextNode('RayBook'));
-  logo.setAttribute('aria-label', trans.__('RayBook home'));
-  logo.setAttribute('title', trans.__('RayBook home'));
+function codeCells(notebook: INotebookModel): ICodeCellModel[] {
+  return Array.from(notebook.cells).filter(
+    (cell): cell is ICodeCellModel => cell.type === 'code'
+  );
+}
+
+function snapshot(notebook: INotebookModel) {
+  const cells = codeCells(notebook);
+  return {
+    code: cells.map((model) => [model.id, model.sharedModel.getSource()]),
+    effects: cells.map((model) => [
+      model.getMetadata('raybook'),
+      model.getMetadata('tags'),
+    ]),
+    kernel: notebook.getMetadata('kernelspec'),
+  };
 }
 
 function jsonHeaders(settings: ServerConnection.ISettings): Headers {
@@ -68,52 +82,25 @@ function jsonHeaders(settings: ServerConnection.ISettings): Headers {
   return headers;
 }
 
-async function saveNotebook(
-  notebook: INotebookModel,
-  path: string,
-  settings: ServerConnection.ISettings
-): Promise<void> {
-  const url = URLExt.join(
-    settings.baseUrl,
-    'api/contents',
-    URLExt.encodeParts(path)
-  );
-  const response = await ServerConnection.makeRequest(
-    url,
-    {
-      ...settings.init,
-      method: 'PUT',
-      headers: jsonHeaders(settings),
-      body: JSON.stringify({
-        type: 'notebook',
-        format: 'json',
-        content: notebook.toJSON(),
-      }),
-    },
-    settings
-  );
-  if (!response.ok) {
-    throw new Error(`Unable to save notebook: HTTP ${response.status}`);
-  }
-}
-
 function applyOutputs(
   notebook: INotebookModel,
   response: IRayBookResponse
 ): void {
-  for (const result of response.cells) {
-    const model = notebook.cells.get(result.index);
-    if (!model || model.type !== 'code') {
-      continue;
+  const byId = new Map(codeCells(notebook).map((model) => [model.id, model]));
+  const updates = response.cells.map((result) => {
+    const model = byId.get(result.id);
+    if (!model) {
+      throw new Error('A returned cell no longer exists. Save and run again.');
     }
-    const code = model as ICodeCellModel;
-    code.outputs.clear();
-    for (const output of result.outputs) {
-      code.outputs.add(output);
+    return { model, result };
+  });
+  notebook.sharedModel.transact(() => {
+    for (const { model, result } of updates) {
+      model.clearExecution();
+      model.outputs.fromJSON(result.outputs);
+      model.executionCount = result.execution_count;
     }
-    code.executionCount = result.execution_count;
-    code.executionState = 'idle';
-  }
+  }, false);
 }
 
 async function requestEnvironment(
@@ -131,7 +118,7 @@ async function requestEnvironment(
     settings
   );
   if (!response.ok) {
-    throw new Error(`Unable to load environment: HTTP ${response.status}`);
+    throw await ServerConnection.ResponseError.create(response);
   }
   return (await response.json()) as IRayBookConfigResponse;
 }
@@ -215,15 +202,28 @@ async function showEnvironment(
 
 async function executeBatch(
   notebook: INotebookModel,
-  items: IPendingExecution[]
+  items: IPendingExecution[],
+  path: string | undefined,
+  expected: ReturnType<typeof snapshot>
 ): Promise<void> {
-  const path = items[0].options.sessionContext?.path;
-  if (!path) {
-    throw new Error('RayBook execution requires a saved notebook path');
+  const context = contexts.get(notebook);
+  if (!context || !path) {
+    throw new Error('RayBook execution requires a saved notebook.');
+  }
+  function checkSnapshot(): void {
+    if (
+      context?.isDisposed ||
+      context?.path !== path ||
+      JSON.stringify(snapshot(notebook)) !== JSON.stringify(expected)
+    ) {
+      throw new Error('Notebook changed during execution. Save and run again.');
+    }
   }
 
+  checkSnapshot();
+  await context.save();
+  checkSnapshot();
   const settings = ServerConnection.makeSettings();
-  await saveNotebook(notebook, path, settings);
   const cellIds = items.map((item) => item.options.cell.model.id);
   const response = await ServerConnection.makeRequest(
     URLExt.join(settings.baseUrl, 'raybook/api/v1/execute'),
@@ -231,25 +231,33 @@ async function executeBatch(
       ...settings.init,
       method: 'POST',
       headers: jsonHeaders(settings),
-      body: JSON.stringify({ path, cell_ids: cellIds }),
+      body: JSON.stringify({
+        path,
+        cell_ids: cellIds,
+        code_cells: expected.code,
+      }),
     },
     settings
   );
   if (!response.ok) {
-    throw new Error(`RayBook execution failed: HTTP ${response.status}`);
+    throw await ServerConnection.ResponseError.create(response);
   }
 
   const result = (await response.json()) as IRayBookResponse;
+  checkSnapshot();
   applyOutputs(notebook, result);
   const completed = new Set(
     result.cells
-      .filter((cell) => cell.status !== 'failed')
+      .filter(
+        ({ status }) =>
+          status === 'executed' ||
+          status === 'reused' ||
+          (status === 'skipped' && result.status === 'completed')
+      )
       .map((cell) => cell.id)
   );
   for (const item of items) {
-    const success =
-      result.status === 'completed' &&
-      completed.has(item.options.cell.model.id);
+    const success = completed.has(item.options.cell.model.id);
     item.options.onCellExecuted({ cell: item.options.cell, success });
     item.resolve(success);
   }
@@ -261,19 +269,34 @@ function flush(notebook: INotebookModel): void {
   if (!items) {
     return;
   }
-  void executeBatch(notebook, items).catch((reason) => {
-    console.error('RayBook execution failed', reason);
-    for (const item of items) {
-      if (item.options.cell instanceof CodeCell) {
-        item.options.cell.model.executionState = 'idle';
-      }
-      item.options.onCellExecuted({
-        cell: item.options.cell,
-        success: false,
+  // Jupyter calls runCell for a selection in one turn. Serialize separate
+  // selections so a slow response cannot overwrite a later one.
+  const path = contexts.get(notebook)?.path;
+  const expected = snapshot(notebook);
+  const previous = running.get(notebook) ?? Promise.resolve();
+  const batch = previous
+    .then(() => executeBatch(notebook, items, path, expected))
+    .catch((reason) => {
+      const trans = (items[0].options.translator ?? nullTranslator).load(
+        'notebook'
+      );
+      void showDialog({
+        title: trans.__('RayBook execution failed'),
+        body: reason instanceof Error ? reason.message : String(reason),
+        buttons: [Dialog.okButton()],
       });
-      item.resolve(false);
-    }
-  });
+      for (const item of items) {
+        if (item.options.cell instanceof CodeCell) {
+          item.options.cell.model.executionState = 'idle';
+        }
+        item.options.onCellExecuted({
+          cell: item.options.cell,
+          success: false,
+        });
+        item.resolve(false);
+      }
+    });
+  running.set(notebook, batch);
 }
 
 const executor: INotebookCellExecutor = {
@@ -308,10 +331,14 @@ const executorPlugin: JupyterFrontEndPlugin<INotebookCellExecutor> = {
   description: 'Executes notebook cells through the RayBook server extension.',
   autoStart: true,
   provides: INotebookCellExecutor,
-  requires: [ITranslator],
-  activate: (app, translator: ITranslator): INotebookCellExecutor => {
-    applyBranding(translator);
-    void app.restored.then(() => applyBranding(translator));
+  requires: [INotebookWidgetFactory],
+  activate: (
+    _app,
+    factory: NotebookWidgetFactory.IFactory
+  ): INotebookCellExecutor => {
+    factory.widgetCreated.connect((_, panel) => {
+      contexts.set(panel.context.model, panel.context);
+    });
     return executor;
   },
 };
@@ -332,13 +359,12 @@ const environmentPlugin: JupyterFrontEndPlugin<void> = {
       'raybook-environment',
       (panel) => {
         const button = new ToolbarButton({
-          label: trans.__('Environment'),
+          label: trans.__('RayBook environment'),
           tooltip: trans.__('View the registered RayBook environment'),
           onClick: () => {
             void showEnvironment(panel, trans);
           },
         });
-        button.addClass('rb-EnvironmentButton');
         return button;
       }
     );

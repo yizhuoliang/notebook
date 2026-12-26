@@ -35,7 +35,12 @@
 }
 
 #jp-NotebookLogo {
-  /* bring logo to the front so it is selectable by tab*/
+  display: flex;
+  align-items: center;
+  color: var(--jp-ui-font-color0);
+  font-size: var(--jp-ui-font-size2);
+  font-weight: 650;
+  letter-spacing: -0.025em;
   z-index: 10;
 }
 
